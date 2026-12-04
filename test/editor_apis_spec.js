@@ -196,6 +196,101 @@ describe('editor_apis.js HTTP endpoints', function () {
                     });
             });
         });
+
+        it('should list endpoints nested below a bridged device', function (done) {
+            // Mirrors an Aqara M100 bridging a T2 dual relay:
+            // ep1 Aggregator > ep2 bridged T2 > ep3/ep4 OnOffLight
+            var flow = [
+                { id: 'c1', type: 'mattercontroller', name: 'ctrl' }
+            ];
+            helper.load([mockController, editorApisNode], flow, function () {
+                var c1 = helper.getNode('c1');
+                var relay1 = mocks.mockEndpoint(null, { number: 3, name: 'MA-onofflight' });
+                var relay2 = mocks.mockEndpoint(null, { number: 4, name: 'MA-onofflight' });
+                var bridged = mocks.mockEndpoint(null, {
+                    number: 2,
+                    name: 'MA-bridgednode',
+                    getClusterClientById: sinon.stub().withArgs(57).returns(mocks.mockBasicInfo({
+                        getNodeLabelAttribute: sinon.stub().resolves('T2 Relay')
+                    })),
+                    getChildEndpoints: sinon.stub().returns([relay1, relay2])
+                });
+                var aggregator = mocks.mockEndpoint(null, {
+                    number: 1,
+                    deviceType: 14,
+                    name: 'MA-aggregator',
+                    // matter.js stores children in a Map; make sure we don't rely on .length
+                    childEndpoints: new Map([[2, bridged]]),
+                    getChildEndpoints: sinon.stub().returns([bridged])
+                });
+                var conn = mocks.mockConnection({
+                    getDevices: sinon.stub().returns([aggregator])
+                });
+                c1.commissioningController = mocks.mockCommissioningController({
+                    getCommissionedNodes: sinon.stub().returns([BigInt(6001)]),
+                    connectNode: sinon.stub().resolves(conn)
+                });
+
+                var started = Date.now();
+                helper.request()
+                    .get('/_mattercontroller/c1/devices/')
+                    .expect(200)
+                    .end(function (err, res) {
+                        if (err) return done(err);
+                        try {
+                            res.body.should.have.property('6001-2', 'T2 Relay');
+                            res.body.should.have.property('6001-3', 'T2 Relay / onofflight (ep3)');
+                            res.body.should.have.property('6001-4', 'T2 Relay / onofflight (ep4)');
+                            Object.keys(res.body).length.should.equal(3);
+                            // Should respond as soon as discovery is done, not at the timeout
+                            (Date.now() - started).should.be.below(5000);
+                            done();
+                        } catch (e) {
+                            done(e);
+                        }
+                    });
+            });
+        });
+
+        it('should list nested endpoints of composed devices', function (done) {
+            var flow = [
+                { id: 'c1', type: 'mattercontroller', name: 'ctrl' }
+            ];
+            helper.load([mockController, editorApisNode], flow, function () {
+                var c1 = helper.getNode('c1');
+                var child = mocks.mockEndpoint(null, { number: 3, name: 'MA-onofflight' });
+                var ep1 = mocks.mockEndpoint(null, {
+                    number: 1, name: 'MA-powerstrip',
+                    getChildEndpoints: sinon.stub().returns([child])
+                });
+                var ep2 = mocks.mockEndpoint(null, { number: 2, name: 'MA-tempsensor' });
+                var conn = mocks.mockConnection({
+                    getDevices: sinon.stub().returns([ep1, ep2]),
+                    getRootClusterClient: sinon.stub().returns(mocks.mockBasicInfo({
+                        getNodeLabelAttribute: sinon.stub().resolves('Strip')
+                    }))
+                });
+                c1.commissioningController = mocks.mockCommissioningController({
+                    getCommissionedNodes: sinon.stub().returns([BigInt(7001)]),
+                    connectNode: sinon.stub().resolves(conn)
+                });
+
+                helper.request()
+                    .get('/_mattercontroller/c1/devices/')
+                    .expect(200)
+                    .end(function (err, res) {
+                        if (err) return done(err);
+                        try {
+                            res.body.should.have.property('7001-1', 'Strip-powerstrip');
+                            res.body.should.have.property('7001-2', 'Strip-tempsensor');
+                            res.body.should.have.property('7001-3', 'Strip-powerstrip / onofflight (ep3)');
+                            done();
+                        } catch (e) {
+                            done(e);
+                        }
+                    });
+            });
+        });
     });
 
     describe('GET /_mattercontroller/:cid/device/:did/clusters', function () {

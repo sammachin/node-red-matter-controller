@@ -21,101 +21,88 @@ RED.httpAdmin.get('/_mattercontroller/interfaces', RED.auth.needsPermission('adm
 })
 
 // List Devices
-RED.httpAdmin.get('/_mattercontroller/:id/devices/', RED.auth.needsPermission('admin.write'), function(req,res){
-    let ctrl_node = RED.nodes.getNode(req.params.id)
-    // Use a state object so the polling function can see updates
-    let state = { complete: false, devices: {} }
-    if (ctrl_node){
-        const nodes = ctrl_node.commissioningController.getCommissionedNodes();
-        if (nodes.length === 0) {
-            res.send(state.devices)
-            return
-        }
-        let pending = nodes.length
-        function markDone() {
-            pending--
-            if (pending <= 0) state.complete = true
-        }
-        nodes.forEach(nodeId => {
-            ctrl_node.commissioningController.connectNode(nodeId)
-            .then((conn) => {
-                let endpoints = conn.getDevices()
-                if (endpoints.length == 1) {  //Simple Device OR Bridge
-                    if (endpoints[0].deviceType == 14) { //Bridge
-                        let bridgeEps = endpoints[0].childEndpoints
-                        if (bridgeEps.length === 0) {
-                            markDone()
-                            return
-                        }
-                        let bridgePending = bridgeEps.length
-                        bridgeEps.forEach((ep) => {
-                            let bridgedinfo = ep.getClusterClientById(57)
-                            bridgedinfo.getNodeLabelAttribute()
-                            .then((nodeLabel) => {
-                                state.devices[`${nodeId}-${ep.number}`] = nodeLabel
-                            })
-                            .catch(() => {
-                                state.devices[`${nodeId}-${ep.number}`] = `(unknown)`
-                            })
-                            .finally(() => {
-                                bridgePending--
-                                if (bridgePending <= 0) markDone()
-                            })
-                        })
+const DEVICE_LIST_TIMEOUT_MS = 30000
 
-                    } else { //Simple Device
-                        let info = conn.getRootClusterClient(BasicInformationCluster)
-                        let ep = endpoints[0]
-                        info.getNodeLabelAttribute()
-                        .then((nodeLabel) => {
-                            state.devices[`${nodeId}-${ep.number}`] = nodeLabel
-                        })
-                        .catch(() => {
-                            state.devices[`${nodeId}-${ep.number}`] = `(unknown)`
-                        })
-                        .finally(() => {
-                            markDone()
-                        })
-                    }
-                } else { //Composed Device
-                    let info = conn.getRootClusterClient(BasicInformationCluster)
-                        info.getNodeLabelAttribute()
-                        .then((nodeLabel) => {
-                            endpoints.forEach((ep) => {
-                                let name = ep.name.split('-')[1]
-                                state.devices[`${nodeId}-${ep.number}`] = `${nodeLabel}-${name}`
-                            })
-                        })
-                        .catch(() => {
-                            endpoints.forEach((ep) => {
-                                state.devices[`${nodeId}-${ep.number}`] = `(unknown)`
-                            })
-                        })
-                        .finally(() => {
-                            markDone()
-                        })
-                }
-            })
-            .catch((error) => {
-                RED.log.warn(`Matter: Could not connect to node ${nodeId}: ${error.message}`)
-                markDone()
-            })
-        })
-        listReadytoSend(res, state, 0)
-        
-    }
-    else {
-        res.sendStatus(404);  
-    }
+// Child endpoints of a (legacy) matter.js Endpoint. `childEndpoints` is a Map,
+// so always go through getChildEndpoints() which returns an array.
+function childrenOf(ep) {
+    if (typeof ep.getChildEndpoints === 'function') return ep.getChildEndpoints()
+    return []
+}
 
-})
-function listReadytoSend(res, state, elapsed) {
-    if (!state.complete && elapsed < 30000) {
-      setTimeout(listReadytoSend, 100, res, state, elapsed + 100)
-    } else {
-        res.send(state.devices)
+// Short device-type name for an endpoint, e.g. "MA-onofflight" -> "onofflight"
+function endpointTypeName(ep) {
+    const name = ep.name || ''
+    return name.split('-')[1] || name || 'endpoint'
+}
+
+// Recursively list every descendant of `ep`, labelled relative to `parentLabel`.
+// Endpoints nested below a bridged device (e.g. the relays of a bridged
+// multi-channel switch) don't carry Bridged Device Basic Information, so they
+// are named after their parent plus their device type and endpoint number.
+function addDescendants(devices, nodeId, ep, parentLabel) {
+    childrenOf(ep).forEach((child) => {
+        const label = `${parentLabel} / ${endpointTypeName(child)} (ep${child.number})`
+        devices[`${nodeId}-${child.number}`] = label
+        addDescendants(devices, nodeId, child, label)
+    })
+}
+
+async function readNodeLabel(clusterClient) {
+    try {
+        return await clusterClient.getNodeLabelAttribute()
+    } catch {
+        return '(unknown)'
     }
 }
+
+async function listNodeDevices(conn, nodeId, devices) {
+    const endpoints = conn.getDevices()
+    if (endpoints.length == 1 && endpoints[0].deviceType == 14) { // Bridge (Aggregator)
+        await Promise.all(childrenOf(endpoints[0]).map(async (ep) => {
+            const bridgedInfo = ep.getClusterClientById(57)
+            const label = bridgedInfo ? await readNodeLabel(bridgedInfo) : `(unknown)`
+            devices[`${nodeId}-${ep.number}`] = label
+            addDescendants(devices, nodeId, ep, label)
+        }))
+    } else if (endpoints.length == 1) { // Simple Device
+        const ep = endpoints[0]
+        const label = await readNodeLabel(conn.getRootClusterClient(BasicInformationCluster))
+        devices[`${nodeId}-${ep.number}`] = label
+        addDescendants(devices, nodeId, ep, label)
+    } else { // Composed Device
+        const nodeLabel = await readNodeLabel(conn.getRootClusterClient(BasicInformationCluster))
+        endpoints.forEach((ep) => {
+            const label = `${nodeLabel}-${endpointTypeName(ep)}`
+            devices[`${nodeId}-${ep.number}`] = label
+            addDescendants(devices, nodeId, ep, label)
+        })
+    }
+}
+
+RED.httpAdmin.get('/_mattercontroller/:id/devices/', RED.auth.needsPermission('admin.write'), function(req,res){
+    let ctrl_node = RED.nodes.getNode(req.params.id)
+    if (!ctrl_node) {
+        res.sendStatus(404)
+        return
+    }
+    const devices = {}
+    const nodes = ctrl_node.commissioningController.getCommissionedNodes()
+    const work = Promise.all(nodes.map((nodeId) =>
+        ctrl_node.commissioningController.connectNode(nodeId)
+        .then((conn) => listNodeDevices(conn, nodeId, devices))
+        .catch((error) => {
+            RED.log.warn(`Matter: Could not list devices for node ${nodeId}: ${error.message}`)
+        })
+    ))
+    // Respond with whatever has been gathered if some nodes are slow/unreachable
+    let timer
+    const timeout = new Promise((resolve) => { timer = setTimeout(resolve, DEVICE_LIST_TIMEOUT_MS) })
+    Promise.race([work, timeout]).then(() => {
+        clearTimeout(timer)
+        res.send(devices)
+    })
+})
 
 // List Clusters
 RED.httpAdmin.get('/_mattercontroller/:cid/device/:did/clusters', RED.auth.needsPermission('admin.write'), function(req,res){
