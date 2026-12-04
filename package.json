@@ -1,6 +1,6 @@
 {
   "name": "@sammachin/node-red-matter-controller",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "description": "Matter Device Controller for Node-RED",
   "scripts": {
     "lint": "eslint .",
